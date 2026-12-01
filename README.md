@@ -3,31 +3,34 @@
 Restore the exact coding-agent session in every terminal after a reboot.
 
 Ghostx is a small configuration integration, not a terminal multiplexer and
-not a daily-use CLI. The first release connects three native persistence
-mechanisms:
+not a daily-use CLI. It connects terminal persistence with Codex session
+identity through two adapters:
 
 - Ghostty restores windows, tabs, splits, working directories, and stable
   terminal-surface UUIDs.
+- Rex restores sessions, windows, panes, and shell working directories, while
+  its zsh adapter wraps the `codex` command in each Rex shell.
 - Codex lifecycle hooks expose the exact session UUID on session start and on
   the next prompt in an already-running session.
-- zsh starts a one-shot restore helper when a restored Ghostty process opens
-  its shells.
+- zsh starts the relevant one-shot restore helper when a restored terminal
+  process opens its shells.
 
-After a Ghostty surface has been bound, its saved session can be restored even
-when many Codex sessions share the same working directory. Initial binding of
-older Ghostty shells without a surface ID still relies on the focused terminal
-and matching cwd; it can be ambiguous when several terminals share that cwd.
+Ghostty and Rex use different stable identities. Ghostty uses a surface UUID.
+Rex uses a session UUID plus a window and block UUID. Codex supplies the root
+thread UUID. Ghostx stores the appropriate relationship in a local state file.
 
 ```text
-Ghostty surface UUID <-> Codex session UUID
-          |                    |
-          +---- local state ---+
-                    |
-              reboot / relaunch
-                    |
-        Ghostty restores the same surface UUID
-                    |
-          codex resume <exact-session-uuid>
+Ghostty surface UUID ───────┐
+                           ├─ local Ghostx state ── reboot / relaunch
+Codex session UUID ────────┘                 │
+                                            └─ Ghostty restores surface
+                                               └─ codex resume <UUID>
+
+Rex session/window/block UUID ─┐
+                               ├─ local Ghostx state ── Rex server restore
+Codex session UUID ────────────┘                 │
+                                                 └─ Rex starts a shell
+                                                    └─ wrapper restores Codex
 ```
 
 ## Status
@@ -45,9 +48,20 @@ local files. The Rex adapter reads Codex rollout metadata to verify the ID.
 ### Rex recovery
 
 Start Codex as usual in a local Rex zsh after installing Ghostx. New login
-shells pick up the integration automatically. To enable an existing idle shell
-for its next Codex invocation, source `~/.local/share/ghostx/runtime/shell/ghostx.zsh`
-(under `$XDG_DATA_HOME` if configured).
+shells pick up the integration automatically. The wrapper is the zsh function
+defined in `runtime/shell/ghostx.zsh`. It is enabled only when
+`TERM_PROGRAM=rex`, so Ghostty's normal Codex command is unaffected.
+
+For a tracked Rex invocation, that function records the Rex session/block,
+launch mode, cwd, and Codex UUID before executing the real `codex` binary. It
+also starts `runtime/shell/rex-title.lua`, which watches the foreground Codex
+title when `codex agents` switches conversations. The Perl helper at
+`runtime/libexec/rex-codex-state` validates the live Rex pane and writes
+`${XDG_STATE_HOME:-~/.local/state}/ghostx/rex-state.json`.
+
+To enable an existing idle Rex shell for its next Codex invocation, source
+`~/.local/share/ghostx/runtime/shell/ghostx.zsh` (under `$XDG_DATA_HOME` if
+configured).
 
 | Launch | What opens when Rex restarts |
 | --- | --- |
@@ -96,9 +110,9 @@ file's presence does not guarantee Codex can resume it. Other statuses explain
 why a mapping cannot be suggested; no commands are sent to panes.
 
 The preview also shows clean exits, missing panes, and older experimental
-records. Only shell-tracked invocations or explicitly adopted live
-commands qualify for automatic recovery. Session history, in-flight processes,
-and permission settings remain under Codex's control.
+records. Only shell-tracked invocations or explicitly adopted live commands
+qualify for automatic recovery. Session history, in-flight processes, and
+permission settings remain under Codex's control.
 
 If Codex panes were already running before the Rex adapter was loaded, adopt
 them without sending input to any pane:
@@ -129,7 +143,13 @@ The installer is idempotent and preserves existing configuration. It:
 3. Appends Ghostx `SessionStart` and `UserPromptSubmit` groups to
    `~/.codex/hooks.json` without replacing existing hooks.
 4. Adds one marked source block to `~/.zshrc`.
-5. Removes obsolete title-probe helpers from earlier Ghostx installations.
+5. Installs the Rex wrapper, title observer, state helper, restore preview, and
+   live-pane reconciliation command alongside the Ghostty helpers.
+6. Removes obsolete title-probe helpers from earlier Ghostx installations.
+
+The installer does not download or start a daemon. It copies the wrapper and
+helpers from this checkout into the local runtime directory, then updates the
+marked shell and Codex hook blocks. The wrapper is used only by Rex zsh shells.
 
 After the first install, open `/hooks` once and trust the Ghostx hooks if they
 are pending review. In Ghostty, new and resumed Codex sessions bind at `SessionStart`.
@@ -185,10 +205,16 @@ terminal and accepts it only when Ghostty's reported working directory matches
 the hook's current working directory. It never changes the terminal title.
 During restoration, Ghostx injects the known surface UUID into the exact
 `codex resume` command, so restored sessions do not depend on focus. The
-mapping is stored at:
+Ghostty mapping is stored at:
 
 ```text
 ${XDG_STATE_HOME:-~/.local/state}/ghostx/state.json
+```
+
+The Rex mapping is stored separately at:
+
+```text
+${XDG_STATE_HOME:-~/.local/state}/ghostx/rex-state.json
 ```
 
 The restore helper runs once per Ghostty application process, keyed by that
