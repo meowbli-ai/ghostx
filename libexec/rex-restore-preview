@@ -1,0 +1,147 @@
+#!/usr/bin/perl
+
+# Read-only recovery inventory. It never starts Rex, creates panes, reads
+# terminal contents, or writes commands to an existing terminal.
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use File::Find qw(find);
+use JSON::PP;
+
+my $json_output = @ARGV == 1 && $ARGV[0] eq '--json';
+if (@ARGV && !$json_output) {
+    print STDERR "Usage: rex-restore-preview [--json]\n";
+    exit 2;
+}
+my $dir = $ENV{GHOSTX_STATE_DIR} // (($ENV{XDG_STATE_HOME} // "$ENV{HOME}/.local/state") . '/ghostx');
+my $path = "$dir/rex-state.json";
+my $json = JSON::PP->new->utf8->canonical;
+if (!-f $path) {
+    print STDERR "No Rex state found at $path. Start or prompt a Codex session in Rex first.\n";
+    exit 1;
+}
+open(my $in, '<', $path) or die "Cannot read $path: $!\n";
+my $raw = do { local $/; <$in> };
+close($in);
+my $state = eval { $json->decode($raw) };
+ref($state) eq 'HASH' && ($state->{version} // '') eq '1' && ref($state->{blocks}) eq 'HASH'
+    or die "Invalid or unsupported Rex state: $path\n";
+my $server = $ENV{REX_SERVER} // '';
+$server =~ m{\Aunix:///[^\r\n]*\z} or die "REX_SERVER must name the local Unix socket.\n";
+
+my $rex = $ENV{REX_BIN_DIR} && -x "$ENV{REX_BIN_DIR}/rex" ? "$ENV{REX_BIN_DIR}/rex" : 'rex';
+sub rex_json {
+    my (@args) = @_;
+    open(my $pipe, '-|', $rex, '--autostart=false', '--timeout', '1s', '-S', $server, @args)
+        or return;
+    local $/;
+    my $output = <$pipe>;
+    close($pipe) or return;
+    return eval { $json->decode($output) };
+}
+my $server_status = rex_json('server', 'status', '--json');
+ref($server_status) eq 'HASH' && $server_status->{host_id} or die "Cannot inspect the current Rex server; no server was started.\n";
+my $local_host = $server_status->{host_id};
+my $codex_dir = $ENV{CODEX_HOME} // "$ENV{HOME}/.codex";
+my $local_codex_dir = abs_path($codex_dir) // '';
+my %rollouts;
+my @rollout_warnings;
+for my $root ("$codex_dir/sessions", "$codex_dir/archived_sessions") {
+    next unless -d $root;
+    find({ no_chdir => 1, wanted => sub {
+        return unless -f $_;
+        if (/-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl\z/) {
+            my $id = lc($1);
+            my $kind = $root =~ m{/archived_sessions\z} ? 'archived' : 'active';
+            $rollouts{$id} = $kind if $kind eq 'active' || !exists $rollouts{$id};
+        }
+    }, preprocess => sub {
+        push @rollout_warnings, $File::Find::dir unless -r $File::Find::dir;
+        return @_;
+    } }, $root);
+}
+
+my (%views, @records);
+my $uuid = qr/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
+for my $block (sort keys %{$state->{blocks}}) {
+    my $saved = $state->{blocks}{$block};
+    next unless ref($saved) eq 'HASH';
+    my $id = $saved->{selected_session_id} // $saved->{session_id} // '';
+    my $session = $saved->{rex_session_id} // '';
+    my $cwd = $saved->{cwd};
+    my $owned = ($saved->{provenance} // '') =~ /\Arex-(?:shell|direct|reconciled)\z/;
+    my $picker = $owned && !length($id) && ($saved->{launch_mode} // '') =~ /\A(?:agents|interactive)\z/;
+    my $result = { map { $_ => $saved->{$_} } qw(rex_session_id block_id agent session_id selected_session_id cwd updated_at launch_mode active no_daemon) };
+    my $reason;
+    if (ref($id) || ref($session) || ref($cwd) || !defined($cwd) || $cwd !~ m{\A/}
+        || $cwd =~ /[\x00-\x1f\x7f]/ || $block !~ /^block:$uuid\z/ || ($saved->{block_id} // '') ne $block
+        || $session !~ /^session:$uuid\z/ || (!$picker && $id !~ /^$uuid\z/) || ($saved->{agent} // '') ne 'codex') {
+        $reason = 'invalid-record';
+    } elsif (($saved->{server} // '') ne $server) {
+        $reason = 'different-server';
+    } elsif (!$owned && ($saved->{provenance} // '') ne 'foreground-codex') {
+        $reason = 'unverified-binding';
+    } elsif (exists($saved->{active}) && !$saved->{active}) {
+        $reason = 'session-ended';
+    } elsif ($owned && ($saved->{host_id} // '') ne $local_host) {
+        $reason = 'different-host';
+    } elsif ($owned && ($saved->{codex_home} // '') ne $local_codex_dir) {
+        $reason = 'different-codex-home';
+    } elsif (!-d ($saved->{cwd} // '')) {
+        $reason = 'missing-cwd';
+    } elsif (!$picker && !$rollouts{lc($id)}) {
+        $reason = @rollout_warnings ? 'rollout-unknown' : 'missing-rollout';
+    } elsif (!$picker && $rollouts{lc($id)} eq 'archived') {
+        $reason = 'archived-rollout';
+    } else {
+        $views{$session} = rex_json('api', 'call', '-s', $session, 'session.list_blocks', '{}') unless exists $views{$session};
+        my $view = $views{$session};
+        if (ref($view) ne 'HASH' || ref($view->{blocks}) ne 'ARRAY') {
+            $reason = 'session-unavailable';
+        } else {
+            my ($match) = grep { ($_->{block_id} // '') eq $block } @{$view->{blocks}};
+            if (!$match) { $reason = 'block-missing'; }
+            elsif (($match->{host_id} // '') ne $local_host) { $reason = 'remote-block'; }
+            elsif (($match->{flavor} // '') ne 'com.superlogical.terminal.shell') { $reason = 'unsupported-block'; }
+            else {
+                $result->{window_id} = $match->{window_id} if defined $match->{window_id};
+                $result->{placement} = $match->{placement};
+                my $process = rex_json('block', 'call', '-s', $session, '-b', $block, 'process');
+                if (ref($process) ne 'HASH' || ref($process->{foreground}) ne 'HASH') {
+                    $reason = 'process-unknown';
+                } elsif (($match->{placement} // '') ne 'placed') {
+                    $reason = 'detached-block';
+                } elsif (($process->{foreground}{name} // '') eq 'codex') {
+                    $reason = 'codex-running';
+                } elsif (($process->{foreground}{name} // '') =~ /\A(?:zsh|bash|fish|sh)\z/) {
+                    # Shell status cannot prove that its prompt or input is empty.
+                    my $actual_cwd = $process->{foreground}{cwd};
+                    my $expected_cwd = abs_path($cwd);
+                    my $shell_cwd = defined($actual_cwd) && !ref($actual_cwd) ? abs_path($actual_cwd) : undef;
+                    if (!defined($expected_cwd) || !defined($shell_cwd)) { $reason = 'cwd-unknown'; }
+                    elsif ($expected_cwd ne $shell_cwd) { $reason = 'cwd-mismatch'; }
+                    else { $reason = $picker ? 'manual-agents' : 'manual-resume'; }
+                } else { $reason = 'other-process'; }
+            }
+        }
+    }
+    $result->{status} = $reason;
+    push @records, $result;
+}
+my $output = { version => 1, records => \@records, rollout_scan_complete => @rollout_warnings ? JSON::PP::false : JSON::PP::true };
+if ($json_output) {
+    print $json->pretty->encode($output);
+} else {
+    print "Rex Codex mappings (read-only; no commands are sent):\n";
+    for my $item (@records) {
+        my $target = $item->{selected_session_id} // $item->{session_id};
+        printf "%s\t%s\t%s\t%s\n", $item->{status}, $target // '?', $item->{block_id} // '?', $item->{cwd} // '?';
+        if ($item->{status} eq 'manual-resume') {
+            my $embedded = $item->{no_daemon} ? ' --no-daemon' : '';
+            print "  In this pane, after confirming it is at an empty prompt: codex$embedded resume $target\n";
+        } elsif ($item->{status} eq 'manual-agents') {
+            print "  In this pane, after confirming it is at an empty prompt: codex agents\n";
+        }
+    }
+    print "No mappings recorded yet.\n" unless @records;
+}

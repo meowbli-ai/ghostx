@@ -13,8 +13,10 @@ mechanisms:
 - zsh starts a one-shot restore helper when a restored Ghostty process opens
   its shells.
 
-After a session has been bound once, restoration is deterministic even when
-many Codex sessions share the same working directory.
+After a Ghostty surface has been bound, its saved session can be restored even
+when many Codex sessions share the same working directory. Initial binding of
+older Ghostty shells without a surface ID still relies on the focused terminal
+and matching cwd; it can be ambiguous when several terminals share that cwd.
 
 ```text
 Ghostty surface UUID <-> Codex session UUID
@@ -30,16 +32,86 @@ Ghostty surface UUID <-> Codex session UUID
 
 ## Status
 
-The initial adapter set is intentionally narrow:
+The adapter set is intentionally narrow:
 
 - macOS
-- Ghostty 1.3 or newer
+- Ghostty 1.3 or newer, or a local Rex server
 - Codex CLI hooks
 - zsh
 
-There is no daemon, tmux dependency, cloud service, analytics, or telemetry.
-Ghostx stores only terminal UUIDs, agent type, session UUIDs, and timestamps.
-It never reads transcript contents.
+Ghostx requires no additional daemon or network service. Session bindings are
+local files. The Rex adapter reads Codex rollout metadata to verify the ID.
+
+### Rex recovery
+
+Start Codex as usual in a local Rex zsh after installing Ghostx. New login
+shells pick up the integration automatically. To enable an existing idle shell
+for its next Codex invocation, source `~/.local/share/ghostx/runtime/shell/ghostx.zsh`
+(under `$XDG_DATA_HOME` if configured).
+
+| Launch | What opens when Rex restarts |
+| --- | --- |
+| `codex agents` | The agent command center. Select a conversation there. |
+| `codex resume UUID` | The conversation named on the command line, if its local rollout still exists. |
+| `codex --no-daemon`, optionally with `resume` or `fork` | The exact thread once its foreground hook has reported the ID. Until then, the command center opens. |
+| `codex`, `codex resume` (picker), or `codex fork UUID` with a shared daemon | The command center. The background daemon serves several panes, and its hooks cannot establish which thread this pane is displaying. |
+
+Rex restores the layout. On its first prompt, each top-level login zsh checks
+its block and session IDs, local host, server instance, working directory, and
+Codex home. A matching invocation from the preceding server opens in that
+shell once. Closing Codex back to the shell marks the invocation finished, so
+it stays closed. A closed Rex pane stays closed too.
+
+The integration tracks the simple commands above, including the
+`--no-daemon` flag. For tracked Rex invocations it asks Codex to display the
+current root thread ID in the terminal title. Ghostx listens for that title and
+stores the exact selected rollout after checking the live Codex PID. A later
+`codex agents` restore opens that selected conversation directly. If the title
+is unavailable, ambiguous, or its rollout has been removed, recovery opens the
+agent command center so you can choose safely. Custom aliases, shell functions,
+profiles, remote endpoints, and other CLI options keep their existing behavior.
+Trust Ghostx in Codex's `/hooks` if prompted to enable exact thread updates in
+embedded mode.
+
+Rex displays the first 29 characters of the selected thread ID followed by
+`...`. This makes same-directory conversations distinguishable without putting
+the full ID in the title. Existing Codex processes only get the title setting
+when they are started through the integration again. An idle Rex shell can load
+the current wrapper with `source ~/.local/share/ghostx/runtime/shell/ghostx.zsh`.
+
+Rex state lives in `${XDG_STATE_HOME:-~/.local/state}/ghostx/rex-state.json`.
+From a Rex terminal, inspect saved entries with the read-only preview:
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/ghostx/runtime/libexec/rex-restore-preview"
+```
+
+Add `--json` for structured output. The preview checks the connected local
+server, live pane identity, process, working directory, and whether a Codex
+rollout file exists. `manual-resume` means an apparently idle shell and a
+matching rollout exist and the shell is in the recorded directory; it **does
+not prove the shell's prompt is empty**.
+Inspect the named pane before manually entering the shown command. A rollout
+file's presence does not guarantee Codex can resume it. Other statuses explain
+why a mapping cannot be suggested; no commands are sent to panes.
+
+The preview also shows clean exits, missing panes, and older experimental
+records. Only shell-tracked invocations or explicitly adopted live
+commands qualify for automatic recovery. Session history, in-flight processes,
+and permission settings remain under Codex's control.
+
+If Codex panes were already running before the Rex adapter was loaded, adopt
+them without sending input to any pane:
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/ghostx/runtime/libexec/reconcile-rex-codex"
+```
+
+The reconciliation command only records panes whose current Rex process is a
+foreground Codex owned by the current user. Explicit `codex resume UUID`
+commands keep their verified UUID. Other panes are recorded as `agents`
+fallbacks unless their title identifies one unambiguous local rollout. Old
+active records for panes that are no longer live are marked inactive.
 
 ## Install
 
@@ -60,11 +132,11 @@ The installer is idempotent and preserves existing configuration. It:
 5. Removes obsolete title-probe helpers from earlier Ghostx installations.
 
 After the first install, open `/hooks` once and trust the Ghostx hooks if they
-are pending review. New and resumed Codex sessions bind at `SessionStart`.
+are pending review. In Ghostty, new and resumed Codex sessions bind at `SessionStart`.
 Sessions that were already running bind progressively on their next prompt.
 No `exec zsh`, new chat, or resume cycle is required.
 
-Binding is deliberately best-effort. If Ghostty is not focused, its working
+Ghostty binding is deliberately best-effort. If Ghostty is not focused, its working
 directory does not match, or AppleScript is temporarily unavailable, the hook
 exits successfully and retries on the next prompt. It has a shorter internal
 deadline than Codex's hook timeout, so a failed save must not block a prompt.
@@ -176,7 +248,16 @@ Run the isolated tests on macOS:
 
 ```sh
 ./tests/test.sh
+sh tests/rex-e2e.sh
 ```
+
+The Rex check requires `rex`, `codex`, `jq`, a C compiler, and macOS. It starts
+a separate server on a temporary Unix socket with its own state directory and
+stops only that server.
+It prints the retained artifact directory, including the before/after server
+identity, restored layout, process observations, and recovery previews. It uses
+a temporary Codex home and an offline provider for a real TUI/hook check; it
+does not test the graphical app's update flow or make an API conversation.
 
 The tests use temporary homes and a mock AppleScript runner. They do not type
 into live terminals or modify real user configuration.

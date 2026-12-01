@@ -1,0 +1,372 @@
+#!/usr/bin/perl
+
+# A shell owns its invocation. Only a hook from that same foreground Codex
+# can refine its session ID. The prompt hook never calls Rex or scans rollouts.
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use Fcntl qw(:DEFAULT :flock);
+use File::Path qw(make_path);
+use File::Temp qw(tempfile);
+use JSON::PP;
+use Time::HiRes qw(sleep time);
+
+umask 0077;
+my $received = time;
+my $mode = shift // '';
+my $uuid = qr/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
+my $title_prefix = qr/[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{5}/;
+my $server = $ENV{REX_SERVER} // '';
+my $session = $ENV{REX_SESSION} // '';
+my $block = $ENV{REX_BLOCK} // '';
+my $dir = $ENV{GHOSTX_STATE_DIR} // (($ENV{XDG_STATE_HOME} // "$ENV{HOME}/.local/state") . '/ghostx');
+my $file = "$dir/rex-state.json";
+my $home = abs_path($ENV{CODEX_HOME} // "$ENV{HOME}/.codex") // '';
+my $json = JSON::PP->new->utf8->canonical;
+
+sub run_json {
+    my $bin = $ENV{REX_BIN_DIR} && -x "$ENV{REX_BIN_DIR}/rex" ? "$ENV{REX_BIN_DIR}/rex" : 'rex';
+    open(my $in, '-|', $bin, '--autostart=false', '--timeout', '1s', '-S', $server, @_) or die "rex\n";
+    local $/;
+    my $raw = <$in>;
+    close($in) or die "rex unavailable\n";
+    return $json->decode($raw);
+}
+
+# Use the login shell's relationship to the PTY child. During a helper
+# invocation the shell itself need not be the reported foreground process.
+sub local_pane {
+    my $status = run_json('server','status','--json');
+    ($status->{endpoint} // '') eq $server && ($status->{instance_id} // '') =~ /^$uuid\z/
+        && ($status->{host_id} // '') =~ /^$uuid\z/ or die "server mismatch\n";
+    my $detail = run_json('block','inspect','-s',$session,$block,'--json');
+    my $pane = $detail->{block};
+    ($detail->{session_id} // '') eq $session && ($pane->{block_id} // '') eq $block
+        && ($pane->{host_id} // '') eq $status->{host_id} && ($pane->{placement} // '') eq 'placed'
+        && ($pane->{flavor} // '') eq 'com.superlogical.terminal.shell' or die "foreign block\n";
+    my $process = run_json('block','call','-s',$session,'-b',$block,'process');
+    return ($status, $process);
+}
+
+sub verify_shell {
+    my ($shell_pid, $child) = @_;
+    $shell_pid =~ /\A[1-9][0-9]*\z/ or die "no shell pid\n";
+    open(my $ps, '-|', '/bin/ps','-o','ppid=,tty=,comm=','-p',$shell_pid) or die "ps\n";
+    my $line = <$ps> // '';
+    close($ps) or die "no shell\n";
+    $line =~ /^\s*(\d+)\s+(?:ttys\d+|pts\/\d+)\s+(?:.*\/)?-?zsh\s*\z/ or die "not tty zsh\n";
+    $shell_pid == ($child->{pid} // 0) || ($1 == ($child->{pid} // 0) && ($child->{name} // '') eq 'login')
+        or die "not root shell\n";
+}
+
+# Adoption is for a known Rex command block created without --keep-open.
+# Require the terminal child and foreground PID to name the same exact resume.
+sub direct_resume {
+    my ($process, $id) = @_;
+    my $child = $process->{child};
+    my $fg = $process->{foreground};
+    return unless ref($child) eq 'HASH' && ref($fg) eq 'HASH' && ($child->{pid} // 0) == ($fg->{pid} // -1)
+        && ($child->{name} // '') eq 'codex' && ($child->{user_id} // -1) == $<
+        && ($fg->{cwd} // '') =~ m{\A/[^\x00-\x1f\x7f]*\z};
+    my $binary = $child->{invoked_path} // $child->{path} // '';
+    return unless $binary =~ m{\A/[^\r\n]+/codex\z};
+    open(my $ps, '-|', '/bin/ps', '-ww', '-p', $child->{pid}, '-o', 'args=') or return;
+    my $args = <$ps> // '';
+    close($ps) or return;
+    chomp $args;
+    return unless $args eq "$binary -c check_for_update_on_startup=false resume $id" || $args eq "$binary resume $id";
+    return abs_path($fg->{cwd});
+}
+
+sub foreground_hook {
+    my $ancestor = getppid;
+    for (1..6) {
+        open(my $ps, '-|', '/bin/ps','-o','pid=,ppid=,tty=,tpgid=,comm=','-p',$ancestor) or last;
+        my $line = <$ps> // '';
+        close($ps) or last;
+        $line =~ /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\S+)\s*\z/ or last;
+        my ($pid,$parent,$tty,$foreground,$command) = ($1,$2,$3,$4,$5);
+        if ($command =~ m{(?:\A|/)codex\z}) {
+            return $pid == $foreground && $tty =~ /\A(?:ttys[0-9]+|pts\/[0-9]+)\z/;
+        }
+        $command =~ m{(?:\A|/)(?:sh|bash|zsh|dash)\z} or last;
+        $ancestor = $parent;
+    }
+    return 0;
+}
+
+sub hook_record {
+    my $token = $ENV{GHOSTX_REX_TOKEN} // '';
+    $token =~ /^$uuid\z/ || ($ENV{GHOSTX_REX_EXPERIMENTAL_BINDING} // '') eq '1' or die "untracked\n";
+    foreground_hook() or die "not foreground codex\n";
+    my $raw = '';
+    while (length($raw) <= 8 * 1024 * 1024) {
+        my $n = read(STDIN, my $part, 65536);
+        defined $n or die "read\n";
+        last unless $n;
+        $raw .= $part;
+    }
+    length($raw) <= 8 * 1024 * 1024 or die "payload too large\n";
+    my $payload = $json->decode($raw);
+    ($payload->{hook_event_name} // '') =~ /\A(?:SessionStart|UserPromptSubmit)\z/
+        && ($payload->{session_id} // '') =~ /^$uuid\z/ && !length($payload->{agent_id} // '')
+        && !length($payload->{agent_type} // '') && ($payload->{cwd} // '') =~ m{\A/[^\x00-\x1f\x7f]*\z}
+        or die "invalid payload\n";
+    return $payload;
+}
+
+sub read_state {
+    return {version => 1, blocks => {}} unless -e $file;
+    open(my $in, '<', $file) or die "state read\n";
+    local $/;
+    my $state = $json->decode(<$in>);
+    close($in) or die "state close\n";
+    ref($state) eq 'HASH' && ($state->{version} // '') eq '1' && ref($state->{blocks}) eq 'HASH'
+        or die "invalid state\n";
+    return $state;
+}
+
+sub valid_rollout {
+    my ($id) = @_;
+    $id =~ /^$uuid\z/ or return;
+    require File::Glob;
+    for my $file (File::Glob::bsd_glob(quotemeta($home)."/sessions/*/*/*/*-$id.jsonl")) {
+        next unless -f $file && open(my $fh, '<', $file);
+        my $raw = <$fh>;
+        close($fh);
+        my $first = eval { $json->decode($raw) };
+        next unless ref($first) eq 'HASH' && ($first->{type} // '') eq 'session_meta';
+        my $meta = $first->{payload};
+        next unless ref($meta) eq 'HASH' && ($meta->{id} // '') eq $id;
+        next if ref($meta->{source}) eq 'HASH' && exists $meta->{source}{subagent};
+        return 1;
+    }
+    return 0;
+}
+
+# Codex truncates its 36-character UUID terminal title to 29 characters
+# followed by "...". Accept it only when all local rollouts agree on one ID.
+sub resolve_title {
+    my ($prefix) = @_;
+    return valid_rollout($prefix) ? $prefix : undef if $prefix =~ /^$uuid\z/;
+    require File::Glob;
+    my %ids;
+    for my $pattern ("/sessions/*/*/*/*-$prefix*.jsonl", "/archived_sessions/*-$prefix*.jsonl") {
+        for my $match (File::Glob::bsd_glob(quotemeta($home).$pattern)) {
+            $ids{lc $1} = 1 if $match =~ /-($uuid)\.jsonl\z/;
+        }
+    }
+    my @ids = keys %ids;
+    return @ids == 1 && valid_rollout($ids[0]) ? $ids[0] : undef;
+}
+
+sub title_id {
+    my ($text, $allow_suffixless) = @_;
+    return if !defined($text) || ref($text);
+    return lc $1 if $text =~ /\A($uuid)\z/;
+    return lc $1 if $text =~ /\A($title_prefix)(?:\.{3}|\x{2026})\z/;
+    return lc $1 if $allow_suffixless && $text =~ /\A($title_prefix)\z/;
+    return;
+}
+
+sub run {
+    if ($mode eq 'prune') {
+        my %keep = map { $_ => 1 } grep { /^block:$uuid\z/ } @ARGV;
+        make_path($dir, { mode => 0700 }) unless -d $dir;
+        sysopen(my $lock, "$dir/.rex-state.lock", O_CREAT | O_RDWR, 0600) or die "lock\n";
+        flock($lock, LOCK_EX) or die "busy\n";
+        my $state = read_state();
+        for my $key (keys %{$state->{blocks}}) {
+            next unless ref($state->{blocks}{$key}) eq 'HASH' && $state->{blocks}{$key}{active};
+            $state->{blocks}{$key}{active} = JSON::PP::false unless $keep{$key};
+        }
+        my ($out, $tmp) = tempfile('.rex-state.XXXXXXXX', DIR => $dir, UNLINK => 1);
+        print {$out} $json->pretty->encode($state) or die "write\n";
+        close($out) && rename($tmp,$file) or die "replace\n";
+        return;
+    }
+    if ($mode eq 'observe') {
+        @ARGV == 4 or return;
+        ($session,$block) = splice(@ARGV,0,2);
+    }
+    ($mode eq 'observe' || ($ENV{TERM_PROGRAM} // '') eq 'rex') && $server =~ m{\Aunix:///[^\r\n]*\z}
+        && $session =~ /^session:$uuid\z/ && $block =~ /^block:$uuid\z/ or return;
+    my $cwd = abs_path('.') // '';
+    my ($status, $payload, $launch, $id, $offline, $token);
+    my ($expected_title, $owner_pid);
+    if ($mode eq 'observe') {
+        ($expected_title, $owner_pid) = @ARGV;
+        return unless $owner_pid =~ /\A[1-9][0-9]{0,9}\z/;
+        $expected_title = title_id($expected_title, 1) // return;
+        return unless -f $file;
+        my $candidate = read_state()->{blocks}{$block};
+        return unless ref($candidate) eq 'HASH' && $candidate->{active}
+            && ($candidate->{provenance} // '') =~ /\Arex-(?:shell|direct|reconciled)\z/
+            && ($candidate->{token} // '') =~ /^$uuid\z/ && ($candidate->{codex_home} // '') =~ m{\A/};
+        $token = $candidate->{token};
+        return if length($ENV{GHOSTX_REX_TOKEN} // '') && $ENV{GHOSTX_REX_TOKEN} ne $token;
+        $home = $candidate->{codex_home};
+        my $process;
+        ($status, $process) = local_pane();
+        my $fg = $process->{foreground};
+        return unless ref($fg) eq 'HASH' && ($fg->{name} // '') eq 'codex'
+            && ($fg->{pid} // 0) == $owner_pid && ($fg->{user_id} // -1) == $<;
+        $id = resolve_title($expected_title);
+    } elsif ($mode eq 'start' || $mode eq 'adopt-direct' || $mode eq 'adopt-live' || $mode eq 'claim') {
+        my $arg = shift @ARGV // '';
+        return if $mode eq 'claim' && !-f $file;
+        $cwd =~ m{\A/[^\x00-\x1f\x7f]*\z} && length $home or return;
+        if ($mode eq 'start') {
+            ($launch,$id,$offline) = @ARGV;
+            return unless defined($offline) && $offline =~ /\A[01]\z/ && $launch =~ /\A(?:interactive|resume|agents)\z/;
+            return if $launch eq 'resume' && $id !~ /^$uuid\z/;
+        } elsif ($mode eq 'adopt-direct') {
+            $id = $arg;
+            return unless $id =~ /^$uuid\z/ && (@ARGV == 1 && $ARGV[0] eq '--closes-on-exit') && valid_rollout($id);
+            ($launch,$offline) = ('resume',0);
+        } elsif ($mode eq 'adopt-live') {
+            # Reconcile a live Codex pane that predates the wrapper. The caller
+            # supplies only observed process metadata. The helper still verifies
+            # the Rex server, block, foreground PID, user, cwd, and executable.
+            my ($pid, $kind, $candidate, $observed_cwd, $observed_title) = ($arg, @ARGV);
+            return unless $pid =~ /\A[1-9][0-9]{0,9}\z/;
+            return unless $kind =~ /\A(?:agents|resume|interactive)\z/;
+            return unless defined $observed_cwd && $observed_cwd =~ m{\A/[^\x00-\x1f\x7f]*\z};
+            return unless defined $observed_title && $observed_title !~ /[\x00-\x1f\x7f]/;
+            my $process;
+            ($status,$process) = local_pane();
+            my $fg = $process->{foreground};
+            return unless ref($fg) eq 'HASH' && ($fg->{name} // '') eq 'codex'
+                && ($fg->{pid} // 0) == $pid && ($fg->{user_id} // -1) == $<
+                && ($fg->{cwd} // '') eq $observed_cwd;
+            my $binary = $fg->{invoked_path} // $fg->{path} // '';
+            return unless $binary =~ m{\A/[^\r\n]+/codex\z};
+            $cwd = $observed_cwd;
+            $launch = $kind;
+            $offline = 0;
+            $id = '';
+            if ($kind eq 'resume' && defined $candidate && $candidate =~ /^$uuid\z/ && valid_rollout($candidate)) {
+                $id = lc $candidate;
+            } elsif ($kind eq 'agents') {
+                my $prefix = title_id($observed_title, 1);
+                $id = resolve_title($prefix) // '' if defined $prefix;
+            }
+            $ENV{GHOSTX_RECONCILED_TITLE} = $observed_title;
+        } else {
+            # Every restored zsh enters here. Avoid contacting Rex for panes
+            # without a tracked invocation or after a clean shell return.
+            my $candidate = read_state()->{blocks}{$block};
+            return unless ref($candidate) eq 'HASH' && $candidate->{active}
+                && ($candidate->{provenance} // '') =~ /\Arex-(?:shell|direct|reconciled)\z/;
+        }
+        my $process;
+        ($status,$process) = local_pane();
+        if ($mode eq 'adopt-direct') {
+            $cwd = direct_resume($process,$id) // return;
+        } elsif ($mode eq 'adopt-live') {
+            return unless ref($process->{foreground}) eq 'HASH';
+        } else {
+            verify_shell($arg, $process->{child});
+        }
+        $token = lc qx{/usr/bin/uuidgen};
+        chomp $token;
+        $token =~ /^$uuid\z/ or return;
+    } elsif ($mode eq 'bind') {
+        $payload = hook_record();
+        $token = $ENV{GHOSTX_REX_TOKEN} // '';
+    } elsif ($mode eq 'finish') {
+        $token = shift @ARGV // '';
+        $token =~ /^$uuid\z/ or return;
+    } else { return; }
+
+    make_path($dir, { mode => 0700 }) unless -d $dir;
+    sysopen(my $lock, "$dir/.rex-state.lock", O_CREAT | O_RDWR, 0600) or die "lock\n";
+    my $deadline = time() + ($mode eq 'bind' ? 0.45 : 1.5);
+    until (flock($lock, LOCK_EX | LOCK_NB)) {
+        time() < $deadline or die "busy\n";
+        sleep 0.01;
+    }
+    my $state = read_state();
+    my $record = $state->{blocks}{$block} // {};
+    my $owned = ($record->{provenance} // '') =~ /\Arex-(?:shell|direct|reconciled)\z/;
+    my $same_pane = ($record->{server} // '') eq $server && ($record->{rex_session_id} // '') eq $session
+        && ($record->{block_id} // '') eq $block;
+    my @reply;
+    if ($mode eq 'observe') {
+        return unless $owned && $same_pane && $record->{active} && ($record->{token} // '') eq $token
+            && ($record->{host_id} // '') eq $status->{host_id} && ($record->{instance_id} // '') eq $status->{instance_id};
+        return if ($record->{selected_title} // '') eq $expected_title
+            && ($record->{selected_session_id} // '') eq ($id // '');
+        my $title = run_json('block','call','-s',$session,'-b',$block,'title');
+        return unless ref($title->{owner}) eq 'HASH' && ($title->{owner}{pid} // 0) == $owner_pid
+            && ($title->{owner}{name} // '') eq 'codex' && (title_id($title->{title}, 0) // '') eq $expected_title;
+        $record->{selected_session_id} = $id;
+        $record->{selected_title} = $expected_title;
+        $record->{selected_at} = time;
+    } elsif ($mode eq 'bind') {
+        return if ($record->{updated_at} // 0) > $received;
+        if ($owned || length($token)) {
+            return unless $owned && $same_pane && $record->{active} && $record->{no_daemon}
+                && ($record->{token} // '') eq $token && ($record->{launch_mode} // '') ne 'agents';
+            $record->{session_id} = $payload->{session_id};
+        } else {
+            $record = {terminal => 'rex', server => $server, rex_session_id => $session, block_id => $block,
+                agent => 'codex', session_id => $payload->{session_id}, cwd => $payload->{cwd}, provenance => 'foreground-codex'};
+        }
+    } elsif ($mode eq 'finish') {
+        return unless $owned && $same_pane && ($record->{token} // '') eq $token;
+        $record->{active} = JSON::PP::false;
+    } elsif ($mode eq 'start' || $mode eq 'adopt-direct' || $mode eq 'adopt-live') {
+        # Don't replace a later invocation with a delayed adoption request.
+        return if $mode =~ /\A(?:adopt-direct|adopt-live)\z/ && $owned && $record->{active}
+            && ($record->{provenance} // '') ne 'rex-reconciled';
+        $record = {terminal => 'rex', server => $server, rex_session_id => $session, block_id => $block, agent => 'codex',
+            cwd => $cwd, codex_home => $home, provenance => $mode eq 'start' ? 'rex-shell' : ($mode eq 'adopt-live' ? 'rex-reconciled' : 'rex-direct'), launch_mode => $launch,
+            session_id => length($id) ? lc($id) : undef, no_daemon => $offline ? JSON::PP::true : JSON::PP::false,
+            active => JSON::PP::true, host_id => $status->{host_id}, instance_id => $status->{instance_id}, token => $token};
+        my $title = $ENV{GHOSTX_RECONCILED_TITLE} // '';
+        $record->{selected_title} = $title if $mode eq 'adopt-live' && length($title);
+        $record->{selected_session_id} = lc($id) if $mode eq 'adopt-live' && length($id);
+        @reply = ($token);
+    } else {
+        return unless $owned && $same_pane && $record->{active} && ($record->{agent} // '') eq 'codex'
+            && ($record->{host_id} // '') eq $status->{host_id} && ($record->{instance_id} // '') =~ /^$uuid\z/
+            && $record->{instance_id} ne $status->{instance_id} && ($record->{cwd} // '') eq $cwd
+            && ($record->{codex_home} // '') eq $home;
+        my $kind = $record->{launch_mode} // '';
+        return unless $kind =~ /\A(?:agents|resume|interactive)\z/;
+        my $target = $record->{session_id} // '';
+        if (exists $record->{selected_title}) {
+            my $selected = $record->{selected_session_id} // '';
+            if (length($selected)) {
+                $target = valid_rollout($selected) ? $selected : '';
+            } else {
+                my $prefix = title_id($record->{selected_title},1);
+                $target = defined $prefix ? (resolve_title($prefix) // '') : '';
+                $record->{selected_session_id} = $target if length($target);
+            }
+            # An explicit resume has a user-provided root that remains a safe
+            # fallback when a later title is unknown or not saved locally.
+            $target = $record->{session_id}
+                if !length($target) && $kind eq 'resume' && valid_rollout($record->{session_id} // '');
+        } elsif (length($target)) {
+            return unless valid_rollout($target);
+        } else {
+            return if $kind eq 'resume';
+        }
+        $record->{instance_id} = $status->{instance_id};
+        $record->{provenance} = 'rex-shell';
+        $record->{token} = $token;
+        @reply = ($token, ($record->{no_daemon} ? 'embedded' : 'default'), length($target) ? $target : 'agents');
+    }
+    $record->{updated_at} = $received;
+    $state->{blocks}{$block} = $record;
+    my ($out, $tmp) = tempfile('.rex-state.XXXXXXXX', DIR => $dir, UNLINK => 1);
+    print {$out} $json->pretty->encode($state) or die "write\n";
+    close($out) && rename($tmp,$file) or die "replace\n";
+    print join("\t", @reply), "\n" if @reply;
+}
+$SIG{ALRM} = sub { die "deadline\n" };
+alarm($mode eq 'bind' ? 2 : 5);
+eval { run() };
+exit 0;

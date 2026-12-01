@@ -2,7 +2,7 @@
   "hooks": {
     "SessionStart": [
       {
-        "matcher": "startup|resume|clear",
+        "matcher": "startup|resume|clear|fork",
         "hooks": [
           {
             "type": "command",
@@ -20,7 +20,7 @@
             "type": "command",
             "command": "__GHOSTX_RUNTIME__/libexec/bind-codex-session",
             "timeout": 10,
-            "statusMessage": "Saving this Codex session for Ghostty restoration"
+            "statusMessage": "Saving this Codex session for terminal restoration"
           }
         ]
       }

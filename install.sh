@@ -22,8 +22,12 @@ cp "$repo_dir/libexec/bind-codex-session" "$runtime_dir/libexec/"
 cp "$repo_dir/libexec/identify-ghostty-surface" "$runtime_dir/libexec/"
 cp "$repo_dir/libexec/restore-codex-sessions" "$runtime_dir/libexec/"
 cp "$repo_dir/libexec/run-with-timeout" "$runtime_dir/libexec/"
+cp "$repo_dir/libexec/rex-codex-state" "$runtime_dir/libexec/"
+cp "$repo_dir/libexec/rex-restore-preview" "$runtime_dir/libexec/"
+cp "$repo_dir/libexec/reconcile-rex-codex" "$runtime_dir/libexec/"
 cp "$repo_dir"/applescript/*.applescript "$runtime_dir/applescript/"
 cp "$repo_dir/shell/ghostx.zsh" "$runtime_dir/shell/"
+cp "$repo_dir/shell/rex-title.lua" "$runtime_dir/shell/"
 # Remove helpers from the title-based implementation when upgrading in place.
 rm -f \
   "$runtime_dir/libexec/backfill-codex-sessions" \
@@ -32,8 +36,11 @@ chmod 755 \
   "$runtime_dir/libexec/bind-codex-session" \
   "$runtime_dir/libexec/identify-ghostty-surface" \
   "$runtime_dir/libexec/restore-codex-sessions" \
-  "$runtime_dir/libexec/run-with-timeout"
-chmod 644 "$runtime_dir"/applescript/*.applescript "$runtime_dir/shell/ghostx.zsh"
+  "$runtime_dir/libexec/run-with-timeout" \
+  "$runtime_dir/libexec/rex-codex-state" \
+  "$runtime_dir/libexec/rex-restore-preview" \
+  "$runtime_dir/libexec/reconcile-rex-codex"
+chmod 644 "$runtime_dir"/applescript/*.applescript "$runtime_dir/shell/ghostx.zsh" "$runtime_dir/shell/rex-title.lua"
 
 mkdir -p "$(dirname -- "$ghostty_config")"
 touch "$ghostty_config"
@@ -127,12 +134,12 @@ ensure_codex_hook() {
 
 ensure_codex_hook \
   SessionStart \
-  'startup|resume|clear' \
+  'startup|resume|clear|fork' \
   'Binding this Codex session to its terminal'
 ensure_codex_hook \
   UserPromptSubmit \
   '' \
-  'Saving this Codex session for Ghostty restoration'
+  'Saving this Codex session for terminal restoration'
 
 touch "$zshrc"
 if ! grep -Fq '# >>> ghostx >>>' "$zshrc"; then
@@ -159,5 +166,5 @@ if [ -n "$instance_id" ]; then
 fi
 
 printf '%s\n' "Ghostx installed."
-printf '%s\n' "Next: send one prompt in each existing Codex session or start/resume one in Ghostty."
+printf '%s\n' "Next: send one prompt in each existing Codex session or start/resume one in Ghostty or Rex."
 printf '%s\n' "Open /hooks once and trust the Ghostx hooks if they are pending review."

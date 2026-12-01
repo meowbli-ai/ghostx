@@ -1,0 +1,47 @@
+#!/bin/zsh
+
+# Adopt already-running Codex panes that were started before Ghostx loaded.
+# This command only writes records after rex-codex-state verifies the live pane.
+setopt pipe_fail no_nomatch
+
+state_helper=${GHOSTX_REX_STATE_HELPER:-${0:A:h}/rex-codex-state}
+[[ -x $state_helper ]] || exit 1
+
+who=$(rex --autostart=false whoami --json) || exit 1
+server=$(printf '%s' "$who" | jq -er '.endpoint') || exit 1
+host=$(printf '%s' "$who" | jq -er '.host_id') || exit 1
+typeset -a live_blocks=()
+
+for session in ${(f)"$(rex --autostart=false ls --json | jq -r '.sessions[].session_id')"}; do
+  [[ -n $session ]] || continue
+  inspect=$(rex --autostart=false session inspect "$session" --json) || continue
+  for block in ${(f)"$(printf '%s' "$inspect" | jq -r '.. | objects | select(has("block_id") and has("label")) | .block_id' | sort -u)"}; do
+    process=$(rex --autostart=false block call -s "$session" -b "$block" process 2>/dev/null) || continue
+    [[ $(printf '%s' "$process" | jq -r '.foreground.name // empty') == codex ]] || continue
+    live_blocks+=("$block")
+    pid=$(printf '%s' "$process" | jq -er '.foreground.pid') || continue
+    cwd=$(printf '%s' "$process" | jq -er '.foreground.cwd') || continue
+    title=$(rex --autostart=false block call -s "$session" -b "$block" title 2>/dev/null | jq -r '.title // . // empty') || title=''
+    args=$(ps -ww -p "$pid" -o args= 2>/dev/null | sed 's/[[:space:]]*$//')
+    kind=interactive
+    candidate=''
+    if [[ $args =~ 'codex resume ([0-9a-fA-F-]{36})$' ]]; then
+      kind=resume
+      candidate=${match[1]}
+    elif [[ $args =~ 'codex( |$).*agents$' ]]; then
+      kind=agents
+    elif [[ $args =~ 'codex( |$)' ]]; then
+      kind=agents
+    else
+      continue
+    fi
+    REX_SERVER=$server REX_SESSION=$session REX_BLOCK=$block \
+      "$state_helper" adopt-live "$pid" "$kind" "$candidate" "$cwd" "$title" >/dev/null 2>&1 || true
+  done
+done
+
+# Records for panes that no longer exist or no longer run Codex must not be
+# eligible for a future restore. Keep every currently live Codex block above.
+if (( ${#live_blocks} )); then
+  REX_SERVER=$server "$state_helper" prune "${live_blocks[@]}" >/dev/null 2>&1 || true
+fi

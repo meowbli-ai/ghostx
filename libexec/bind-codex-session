@@ -8,6 +8,15 @@ set -u
 umask 077
 
 runtime_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd) || exit 0
+
+# Rex has exact pane identity in its environment. Keep its state and locking
+# independent of the Ghostty implementation and never fall back to focus.
+if [ "${TERM_PROGRAM:-}" = rex ]; then
+  rex_binder="$runtime_dir/libexec/rex-codex-state"
+  [ -f "$rex_binder" ] || exit 0
+  exec /usr/bin/perl "$rex_binder" bind
+fi
+
 timeout_runner=${GHOSTX_TIMEOUT_RUNNER:-"$runtime_dir/libexec/run-with-timeout"}
 
 # Codex gives command hooks 10 seconds by default. Keep a stricter total budget

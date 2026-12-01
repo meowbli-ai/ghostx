@@ -239,7 +239,7 @@ assert_eq "$hook_count" "2"
 hook_command=$(/usr/bin/plutil -extract hooks.SessionStart.1.hooks.0.command raw -o - "$fake_home/.codex/hooks.json")
 assert_eq "$hook_command" "$fake_home/.local/share/ghostx/runtime/libexec/bind-codex-session"
 assert_eq "$(/usr/bin/plutil -extract hooks.SessionStart.1.hooks.0.timeout raw -o - "$fake_home/.codex/hooks.json")" "10"
-assert_eq "$(/usr/bin/plutil -extract hooks.SessionStart.1.matcher raw -o - "$fake_home/.codex/hooks.json")" "startup|resume|clear"
+assert_eq "$(/usr/bin/plutil -extract hooks.SessionStart.1.matcher raw -o - "$fake_home/.codex/hooks.json")" "startup|resume|clear|fork"
 prompt_hook_count=$(/usr/bin/plutil -extract hooks.UserPromptSubmit raw -o - "$fake_home/.codex/hooks.json")
 assert_eq "$prompt_hook_count" "1"
 prompt_hook_command=$(/usr/bin/plutil -extract hooks.UserPromptSubmit.0.hooks.0.command raw -o - "$fake_home/.codex/hooks.json")
